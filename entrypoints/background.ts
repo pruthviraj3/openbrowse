@@ -96,6 +96,7 @@ async function handleAgentRequest(
       currentAbortController = new AbortController();
       const result = await runChatCompletion({
         messages: message.messages,
+        targetTabId: message.targetTabId,
         reasoningEffort: message.reasoningEffort,
         signal: currentAbortController.signal,
         onEvent: broadcastAgentEvent,

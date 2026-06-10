@@ -18,6 +18,8 @@ dist
 stats.html
 stats-*.json
 .wxt
+.agents
+skills-lock.json
 
 # Editor directories and files
 .vscode/*

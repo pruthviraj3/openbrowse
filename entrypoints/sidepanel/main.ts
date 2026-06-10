@@ -37,6 +37,9 @@ type TranscriptItem = ChatItem | ThinkingItem | ToolItem;
 type ChatSession = {
   id: string;
   title: string;
+  focusTabId?: number;
+  focusTabTitle?: string;
+  focusTabUrl?: string;
   transcript: TranscriptItem[];
   createdAt: number;
   updatedAt: number;
@@ -55,19 +58,33 @@ let activeChatId = '';
 let isRunning = false;
 let runningChatId: string | undefined;
 let isHistoryOpen = false;
+let stoppingForScreenshotChoiceChatId: string | undefined;
 
 app.innerHTML = `
-  <main class="chat-shell">
-    <nav class="chat-tabs" aria-label="Chats">
-      <div class="tab-list"></div>
-      <button class="tab-action new-chat" type="button" aria-label="New chat">+</button>
-      <button class="tab-action history-toggle" type="button" aria-label="Open history">History</button>
-    </nav>
+  <main class="sidepanel-shell">
+    <header class="panel-header">
+      <nav class="chat-tabs" aria-label="Recent chats">
+        <div class="tab-list"></div>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-button history-toggle" type="button" aria-label="Open history" title="History">
+          <span aria-hidden="true">⌘</span>
+        </button>
+        <button class="icon-button new-chat" type="button" aria-label="New chat" title="New chat">
+          <span aria-hidden="true">+</span>
+        </button>
+      </div>
+    </header>
 
     <section class="history-panel" hidden>
       <div class="history-header">
-        <p>History</p>
-        <button class="history-close" type="button" aria-label="Close history">×</button>
+        <div>
+          <p>History</p>
+          <span class="history-count">0 threads</span>
+        </div>
+        <button class="icon-button history-close" type="button" aria-label="Close history" title="Close history">
+          <span aria-hidden="true">×</span>
+        </button>
       </div>
       <div class="history-list"></div>
     </section>
@@ -76,8 +93,14 @@ app.innerHTML = `
 
     <form class="composer">
       <label class="sr-only" for="prompt">Prompt</label>
-      <textarea id="prompt" name="prompt" rows="4" placeholder="Enter a prompt"></textarea>
-      <button type="submit">Send</button>
+      <textarea id="prompt" name="prompt" rows="4" placeholder="Ask the current tab to do something"></textarea>
+      <div class="composer-footer">
+        <span class="composer-hint">Cmd/Ctrl Enter</span>
+        <div class="composer-actions">
+          <button class="focus-lock" type="button" aria-pressed="false">Focus Lock</button>
+          <button type="submit">Send</button>
+        </div>
+      </div>
     </form>
   </main>
 `;
@@ -86,24 +109,28 @@ const maybeMessageList = app.querySelector<HTMLElement>('.messages');
 const maybeForm = app.querySelector<HTMLFormElement>('.composer');
 const maybePromptInput = app.querySelector<HTMLTextAreaElement>('#prompt');
 const maybeActionButton = app.querySelector<HTMLButtonElement>('button[type="submit"]');
+const maybeFocusLockButton = app.querySelector<HTMLButtonElement>('.focus-lock');
 const maybeTabList = app.querySelector<HTMLElement>('.tab-list');
 const maybeNewChatButton = app.querySelector<HTMLButtonElement>('.new-chat');
 const maybeHistoryToggle = app.querySelector<HTMLButtonElement>('.history-toggle');
 const maybeHistoryPanel = app.querySelector<HTMLElement>('.history-panel');
 const maybeHistoryList = app.querySelector<HTMLElement>('.history-list');
 const maybeHistoryClose = app.querySelector<HTMLButtonElement>('.history-close');
+const maybeHistoryCount = app.querySelector<HTMLElement>('.history-count');
 
 if (
   !maybeMessageList ||
   !maybeForm ||
   !maybePromptInput ||
   !maybeActionButton ||
+  !maybeFocusLockButton ||
   !maybeTabList ||
   !maybeNewChatButton ||
   !maybeHistoryToggle ||
   !maybeHistoryPanel ||
   !maybeHistoryList ||
-  !maybeHistoryClose
+  !maybeHistoryClose ||
+  !maybeHistoryCount
 ) {
   throw new Error('Missing sidepanel controls');
 }
@@ -112,12 +139,14 @@ const messageList = maybeMessageList;
 const form = maybeForm;
 const promptInput = maybePromptInput;
 const actionButton = maybeActionButton;
+const focusLockButton = maybeFocusLockButton;
 const tabList = maybeTabList;
 const newChatButton = maybeNewChatButton;
 const historyToggle = maybeHistoryToggle;
 const historyPanel = maybeHistoryPanel;
 const historyList = maybeHistoryList;
 const historyClose = maybeHistoryClose;
+const historyCount = maybeHistoryCount;
 
 const port = browser.runtime.connect({ name: AI_AGENT_PORT });
 
@@ -172,6 +201,10 @@ port.onMessage.addListener((event: AgentEvent) => {
     touchChat(chat);
     renderMessages();
     void saveSessions();
+    if (event.name === 'inspect_screen' && isScreenshotFocusError({ kind: 'tool', name: event.name, error: event.error })) {
+      stoppingForScreenshotChoiceChatId = chat.id;
+      void stopAgent();
+    }
     return;
   }
 
@@ -202,7 +235,11 @@ port.onMessage.addListener((event: AgentEvent) => {
 
   if (event.type === 'agent:stopped') {
     markPendingAssistantDone(chat);
-    chat.transcript.push({ kind: 'chat', role: 'assistant', content: 'Stopped.' });
+    const stoppedForScreenshotChoice = stoppingForScreenshotChoiceChatId === chat.id;
+    stoppingForScreenshotChoiceChatId = undefined;
+    if (!stoppedForScreenshotChoice) {
+      chat.transcript.push({ kind: 'chat', role: 'assistant', content: 'Stopped.' });
+    }
     isRunning = false;
     runningChatId = undefined;
     touchChat(chat);
@@ -214,7 +251,12 @@ port.onMessage.addListener((event: AgentEvent) => {
 
   if (event.type === 'agent:error') {
     markPendingAssistantDone(chat);
-    chat.transcript.push({ kind: 'chat', role: 'assistant', content: event.error });
+    const stoppedForScreenshotChoice = stoppingForScreenshotChoiceChatId === chat.id
+      && event.error === 'Stopped by user.';
+    stoppingForScreenshotChoiceChatId = undefined;
+    if (!stoppedForScreenshotChoice) {
+      chat.transcript.push({ kind: 'chat', role: 'assistant', content: event.error });
+    }
     isRunning = false;
     runningChatId = undefined;
     touchChat(chat);
@@ -266,6 +308,10 @@ historyClose.addEventListener('click', () => {
   renderHistory();
 });
 
+focusLockButton.addEventListener('click', () => {
+  void toggleFocusLock();
+});
+
 tabList.addEventListener('click', (event) => {
   const target = event.target as HTMLElement;
   const deleteButton = target.closest<HTMLButtonElement>('[data-delete-chat]');
@@ -295,6 +341,20 @@ historyList.addEventListener('click', (event) => {
     activateChat(item.dataset.chatId || '');
     isHistoryOpen = false;
     renderHistory();
+  }
+});
+
+messageList.addEventListener('click', (event) => {
+  const target = event.target as HTMLElement;
+  const focusButton = target.closest<HTMLButtonElement>('[data-focus-tab-and-retry]');
+  if (focusButton) {
+    void focusTabAndRetryScreenshot(focusButton.dataset.focusTabAndRetry || '');
+    return;
+  }
+
+  const skipButton = target.closest<HTMLButtonElement>('[data-skip-screenshot-and-retry]');
+  if (skipButton) {
+    void skipScreenshotAndRetry(skipButton.dataset.skipScreenshotAndRetry || '');
   }
 });
 
@@ -344,6 +404,7 @@ async function sendPrompt(): Promise<void> {
     return;
   }
 
+  const requestTabId = chat.focusTabId ?? (await getCurrentBrowserTab()).id;
   const isFirstUserMessage = !chat.transcript.some((item) => item.kind === 'chat' && item.role === 'user');
   chat.transcript.push({ kind: 'chat', role: 'user', content });
   touchChat(chat);
@@ -360,10 +421,15 @@ async function sendPrompt(): Promise<void> {
     void saveSessions();
   }
 
+  await runChatRequest(chat, requestTabId);
+}
+
+async function runChatRequest(chat: ChatSession, requestTabId: number): Promise<void> {
   const result = await browser.runtime.sendMessage({
     type: AI_AGENT_MESSAGE,
     action: 'chat',
     messages: getChatHistory(chat),
+    targetTabId: requestTabId,
   }) as AgentResult;
 
   if (!result.ok && result.error !== 'Stopped by user.') {
@@ -380,6 +446,93 @@ async function sendPrompt(): Promise<void> {
     renderAll();
     void saveSessions();
   }
+}
+
+async function focusTabAndRetryScreenshot(chatId: string): Promise<void> {
+  const chat = getChatById(chatId);
+  if (!chat || isRunning || chat.focusTabId === undefined) {
+    return;
+  }
+
+  try {
+    const tab = await browser.tabs.get(chat.focusTabId);
+    if (!tab.id || tab.windowId === undefined) {
+      throw new Error('The Focus Lock tab is no longer available.');
+    }
+
+    await browser.windows.update(tab.windowId, { focused: true });
+    await browser.tabs.update(tab.id, { active: true });
+
+    if (!prepareChatForRetry(chat)) {
+      return;
+    }
+
+    await runChatRequest(chat, tab.id);
+  } catch (error) {
+    markPendingAssistantDone(chat);
+    isRunning = false;
+    runningChatId = undefined;
+    setComposerState();
+    chat.transcript.push({ kind: 'chat', role: 'assistant', content: toErrorMessage(error) });
+    touchChat(chat);
+    renderAll();
+    void saveSessions();
+  }
+}
+
+async function skipScreenshotAndRetry(chatId: string): Promise<void> {
+  const chat = getChatById(chatId);
+  if (!chat || isRunning) {
+    return;
+  }
+
+  try {
+    const requestTabId = chat.focusTabId ?? (await getCurrentBrowserTab()).id;
+    if (!prepareChatForRetry(chat)) {
+      return;
+    }
+
+    chat.transcript.push({
+      kind: 'chat',
+      role: 'user',
+      content:
+        'Continue without using inspect_screen or screenshots. Use other available browser tools such as get_page_context, search_page_text, scrolling, clicking by elementId, typing by elementId, and navigation.',
+    });
+    touchChat(chat);
+    renderAll();
+    void saveSessions();
+
+    await runChatRequest(chat, requestTabId);
+  } catch (error) {
+    markPendingAssistantDone(chat);
+    isRunning = false;
+    runningChatId = undefined;
+    setComposerState();
+    chat.transcript.push({ kind: 'chat', role: 'assistant', content: toErrorMessage(error) });
+    touchChat(chat);
+    renderAll();
+    void saveSessions();
+  }
+}
+
+function prepareChatForRetry(chat: ChatSession): boolean {
+  const lastUserIndex = chat.transcript.findLastIndex(
+    (item) => item.kind === 'chat' && item.role === 'user',
+  );
+  if (lastUserIndex === -1) {
+    return false;
+  }
+
+  chat.transcript = chat.transcript.slice(0, lastUserIndex + 1);
+  activeChatId = chat.id;
+  isRunning = true;
+  runningChatId = chat.id;
+  touchChat(chat);
+  setComposerState();
+  renderAll();
+  void saveSessions();
+
+  return true;
 }
 
 async function stopAgent(): Promise<void> {
@@ -406,6 +559,9 @@ function normalizeStoredChats(value: ChatSession[]): ChatSession[] {
     .map((chat) => ({
       id: chat.id,
       title: chat.title || UNTITLED_CHAT,
+      focusTabId: typeof chat.focusTabId === 'number' ? chat.focusTabId : undefined,
+      focusTabTitle: typeof chat.focusTabTitle === 'string' ? chat.focusTabTitle : undefined,
+      focusTabUrl: typeof chat.focusTabUrl === 'string' ? chat.focusTabUrl : undefined,
       transcript: Array.isArray(chat.transcript) ? chat.transcript : [],
       createdAt: typeof chat.createdAt === 'number' ? chat.createdAt : Date.now(),
       updatedAt: typeof chat.updatedAt === 'number' ? chat.updatedAt : Date.now(),
@@ -512,13 +668,16 @@ function markPendingAssistantDone(chat: ChatSession): void {
 
 function setComposerState(): void {
   promptInput.disabled = isRunning;
+  focusLockButton.disabled = isRunning;
   actionButton.textContent = isRunning ? 'Stop' : 'Send';
   actionButton.classList.toggle('stop', isRunning);
+  renderFocusLock();
 }
 
 function renderAll(): void {
   renderTabs();
   renderHistory();
+  renderFocusLock();
   renderMessages();
 }
 
@@ -536,6 +695,8 @@ function renderTabs(): void {
 function renderHistory(): void {
   historyPanel.hidden = !isHistoryOpen;
   historyToggle.classList.toggle('active', isHistoryOpen);
+  historyToggle.setAttribute('aria-label', isHistoryOpen ? 'Close history' : 'Open history');
+  historyCount.textContent = `${chats.length} ${chats.length === 1 ? 'thread' : 'threads'}`;
 
   if (!isHistoryOpen) {
     return;
@@ -557,9 +718,14 @@ function renderMessages(): void {
   const transcript = chat?.transcript || [];
 
   if (!transcript.length) {
+    const modeText = chat?.focusTabId
+      ? `Locked to ${focusTabLabel(chat)}`
+      : 'Ready on current page';
     messageList.innerHTML = `
       <div class="empty-state">
-        <p>Ask anything. The agent can inspect, scroll, click, type, and navigate this tab.</p>
+        <p class="empty-kicker">${escapeHtml(modeText)}</p>
+        <h1>Ask for browser work in plain language.</h1>
+        <p>The assistant can inspect page context, navigate, scroll, click, type, and report back as it works.</p>
       </div>
     `;
     return;
@@ -580,12 +746,30 @@ function renderTranscriptItem(item: TranscriptItem): string {
 
   if (item.kind === 'tool') {
     const payload = formatToolPayload(item.error ?? item.result ?? item.input ?? 'Running...');
+    const activeChat = getActiveChat();
+    const showFocusRetry = activeChat && isScreenshotFocusError(item);
     return `
       <article class="tool-message">
         <p class="tool-line">
           <span>${escapeHtml(item.name)}</span>
           <code class="${item.error ? 'tool-error' : ''}">${escapeHtml(payload)}</code>
         </p>
+        ${showFocusRetry ? `
+          <div class="tool-actions">
+            <button
+              class="tool-action"
+              type="button"
+              data-focus-tab-and-retry="${escapeHtml(activeChat.id)}"
+              ${isRunning ? 'disabled' : ''}
+            >Switch to tab and retry screenshot</button>
+            <button
+              class="tool-action secondary"
+              type="button"
+              data-skip-screenshot-and-retry="${escapeHtml(activeChat.id)}"
+              ${isRunning ? 'disabled' : ''}
+            >Skip screenshot</button>
+          </div>
+        ` : ''}
       </article>
     `;
   }
@@ -598,18 +782,75 @@ function renderTranscriptItem(item: TranscriptItem): string {
 }
 
 function displayTitle(chat: ChatSession): string {
-  return chat.title || UNTITLED_CHAT;
+  const firstUserMessage = chat.transcript.find(
+    (item): item is ChatItem => item.kind === 'chat' && item.role === 'user',
+  );
+
+  return firstUserMessage ? titleFromPrompt(firstUserMessage.content) : chat.title || UNTITLED_CHAT;
+}
+
+async function toggleFocusLock(): Promise<void> {
+  const chat = getActiveChat();
+  if (!chat || isRunning) {
+    return;
+  }
+
+  if (chat.focusTabId !== undefined) {
+    chat.focusTabId = undefined;
+    chat.focusTabTitle = undefined;
+    chat.focusTabUrl = undefined;
+  } else {
+    const tab = await getCurrentBrowserTab();
+    chat.focusTabId = tab.id;
+    chat.focusTabTitle = tab.title || '';
+    chat.focusTabUrl = tab.url || '';
+  }
+
+  touchChat(chat);
+  renderAll();
+  void saveSessions();
+}
+
+async function getCurrentBrowserTab(): Promise<Browser.tabs.Tab & { id: number }> {
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+
+  if (!tab?.id) {
+    throw new Error('No current browser tab is available.');
+  }
+
+  return tab as Browser.tabs.Tab & { id: number };
+}
+
+function renderFocusLock(): void {
+  const chat = getActiveChat();
+  const isLocked = chat?.focusTabId !== undefined;
+  focusLockButton.classList.toggle('active', isLocked);
+  focusLockButton.setAttribute('aria-pressed', isLocked ? 'true' : 'false');
+  focusLockButton.textContent = isLocked ? 'Unlock Page' : 'Focus Lock';
+  focusLockButton.title = isLocked
+    ? `Locked to ${focusTabLabel(chat)}. Click to use the current page instead.`
+    : 'Lock this chat to the current tab so navigation and actions stay in that tab.';
+}
+
+function focusTabLabel(chat: ChatSession): string {
+  return chat.focusTabTitle || chat.focusTabUrl || 'selected tab';
+}
+
+function isScreenshotFocusError(item: ToolItem): boolean {
+  return item.name === 'inspect_screen'
+    && item.error === 'Screen inspection requires the Focus Lock tab to be visible. Select the locked tab and try again.';
 }
 
 function titleFromPrompt(message: string): string {
-  const words = message
+  const title = message
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .trim()
     .split(/\s+/)
-    .filter(Boolean);
-  const initials = words.slice(0, 4).map((word) => word[0]?.toUpperCase()).join('');
+    .filter(Boolean)
+    .slice(0, 8)
+    .join(' ');
 
-  return initials || message.trim().slice(0, 4).toUpperCase() || UNTITLED_CHAT;
+  return title || message.trim().slice(0, 40) || UNTITLED_CHAT;
 }
 
 function formatChatDate(value: number): string {
@@ -627,6 +868,14 @@ function formatToolPayload(value: unknown): string {
   }
 
   return JSON.stringify(value);
+}
+
+function toErrorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+
+  return typeof error === 'string' ? error : 'Unknown error';
 }
 
 function escapeHtml(value: string): string {

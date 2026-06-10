@@ -120,7 +120,11 @@ async function runBrowserTool<T>(
   }
 }
 
-function createGetPageContextTool(onEvent?: (event: AgentEvent) => void, signal?: AbortSignal) {
+function createGetPageContextTool(
+  targetTabId?: number,
+  onEvent?: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+) {
   return tool({
     name: 'get_page_context',
     description:
@@ -163,7 +167,7 @@ function createGetPageContextTool(onEvent?: (event: AgentEvent) => void, signal?
         runBrowserTool('get_page_context', onEvent, signal, async () => {
           onEvent?.({ type: 'agent:tool-call', name: 'get_page_context', input: {} });
 
-          const tab = await getActiveTab();
+          const tab = await getBrowserTab(targetTabId);
           await waitForTabReady(tab.id);
           throwIfAborted(signal);
           await delay(500);
@@ -182,7 +186,11 @@ function createGetPageContextTool(onEvent?: (event: AgentEvent) => void, signal?
   });
 }
 
-function createSearchPageTextTool(onEvent?: (event: AgentEvent) => void, signal?: AbortSignal) {
+function createSearchPageTextTool(
+  targetTabId?: number,
+  onEvent?: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+) {
   return tool({
     name: 'search_page_text',
     description:
@@ -218,7 +226,7 @@ function createSearchPageTextTool(onEvent?: (event: AgentEvent) => void, signal?
         runBrowserTool('search_page_text', onEvent, signal, async () => {
           onEvent?.({ type: 'agent:tool-call', name: 'search_page_text', input });
 
-          const tab = await getActiveTab();
+          const tab = await getBrowserTab(targetTabId);
           await waitForTabReady(tab.id);
           throwIfAborted(signal);
 
@@ -236,44 +244,86 @@ function createSearchPageTextTool(onEvent?: (event: AgentEvent) => void, signal?
   });
 }
 
-function createAskScreenQuestionTool(onEvent?: (event: AgentEvent) => void, signal?: AbortSignal) {
+function createInspectScreenTool(
+  targetTabId?: number,
+  onEvent?: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+) {
   return tool({
-    name: 'ask_screen_question',
+    name: 'inspect_screen',
     description:
-      'Ask a focused visual question about the active tab screenshot, such as whether a button exists, what is visible on screen, or where an element appears. This uses a separate vision model and returns a concise answer plus minimal extra context.',
+      'Visually inspect the active tab screenshot. Use this to describe the visible page, answer an optional visual question, and get viewport coordinates for useful visible buttons, fields, links, or click targets when DOM extraction misses them.',
     inputSchema: z.object({
-      question: z.string().describe('Specific visual question to answer from the current screen.'),
+      question: z.string().optional().describe('Optional focused visual question to answer from the current screen.'),
+      includeUsefulTargets: z
+        .boolean()
+        .optional()
+        .describe('Whether to return useful visible action targets with viewport coordinates. Defaults to true.'),
+      maxTargets: z.number().int().min(0).max(10).optional().describe('Maximum useful targets to return. Defaults to 5.'),
     }),
     outputSchema: z.object({
       answer: z.string(),
+      pageDescription: z.string(),
       extraContext: z.string(),
+      usefulTargets: z.array(
+        z.object({
+          label: z.string(),
+          kind: z.string(),
+          x: z.number(),
+          y: z.number(),
+          confidence: z.number(),
+          reason: z.string(),
+        }),
+      ),
       model: z.string(),
     }),
     execute: (input) =>
       runToolSequentially(() =>
-        runBrowserTool('ask_screen_question', onEvent, signal, async () => {
-          onEvent?.({ type: 'agent:tool-call', name: 'ask_screen_question', input });
+        runBrowserTool('inspect_screen', onEvent, signal, async () => {
+          onEvent?.({ type: 'agent:tool-call', name: 'inspect_screen', input });
 
-          const tab = await getActiveTab();
+          const tab = await getBrowserTab(targetTabId);
           await waitForTabReady(tab.id);
           throwIfAborted(signal);
           await delay(500);
           throwIfAborted(signal);
 
+          if (targetTabId !== undefined && !tab.active) {
+            throw new Error('Screen inspection requires the Focus Lock tab to be visible. Select the locked tab and try again.');
+          }
+
+          const [viewportResult] = await browser.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: getViewportMetricsInBrowser,
+          });
+          const viewport = requireScriptResult(viewportResult, 'inspect_screen');
           const screenshotDataUrl = await browser.tabs.captureVisibleTab(tab.windowId, {
             format: 'jpeg',
             quality: 55,
           });
-          const result = await askVisionModel(input.question, screenshotDataUrl, signal);
+          const result = await inspectScreenWithVisionModel(
+            {
+              question: input.question,
+              includeUsefulTargets: input.includeUsefulTargets,
+              maxTargets: input.maxTargets,
+              viewport,
+            },
+            screenshotDataUrl,
+            signal,
+          );
 
-          onEvent?.({ type: 'agent:tool-result', name: 'ask_screen_question', result });
+          onEvent?.({ type: 'agent:tool-result', name: 'inspect_screen', result });
           return result;
         }),
       ),
   });
 }
 
-function createNavigateBrowserTool(onEvent?: (event: AgentEvent) => void, signal?: AbortSignal) {
+function createNavigateBrowserTool(
+  targetTabId?: number,
+  onEvent?: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+) {
   return tool({
     name: 'navigate_browser',
     description:
@@ -291,7 +341,7 @@ function createNavigateBrowserTool(onEvent?: (event: AgentEvent) => void, signal
         runBrowserTool('navigate_browser', onEvent, signal, async () => {
           onEvent?.({ type: 'agent:tool-call', name: 'navigate_browser', input });
 
-          const tab = await getActiveTab();
+          const tab = await getBrowserTab(targetTabId);
           const url = normalizeBrowserUrl(input.url);
           await browser.tabs.update(tab.id, { url });
 
@@ -308,11 +358,15 @@ function createNavigateBrowserTool(onEvent?: (event: AgentEvent) => void, signal
   });
 }
 
-function createScrollPageTool(onEvent?: (event: AgentEvent) => void, signal?: AbortSignal) {
+function createScrollPageTool(
+  targetTabId?: number,
+  onEvent?: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+) {
   return tool({
     name: 'scroll_page',
     description:
-      'Scroll the active page viewport. Use this when content or a target element may be above, below, or sideways off-screen. After scrolling, call get_page_context or ask_screen_question again to see the new visible state.',
+      'Scroll the active page viewport. Use this when content or a target element may be above, below, or sideways off-screen. After scrolling, call get_page_context or inspect_screen again to see the new visible state.',
     inputSchema: z.object({
       direction: z.enum(['up', 'down', 'left', 'right', 'top', 'bottom']).describe('Scroll direction.'),
       amount: z
@@ -331,7 +385,7 @@ function createScrollPageTool(onEvent?: (event: AgentEvent) => void, signal?: Ab
         runBrowserTool('scroll_page', onEvent, signal, async () => {
           onEvent?.({ type: 'agent:tool-call', name: 'scroll_page', input });
 
-          const tab = await getActiveTab();
+          const tab = await getBrowserTab(targetTabId);
           const [result] = await browser.scripting.executeScript({
             target: { tabId: tab.id },
             func: scrollPageInBrowser,
@@ -347,7 +401,11 @@ function createScrollPageTool(onEvent?: (event: AgentEvent) => void, signal?: Ab
   });
 }
 
-function createClickElementTool(onEvent?: (event: AgentEvent) => void, signal?: AbortSignal) {
+function createClickElementTool(
+  targetTabId?: number,
+  onEvent?: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+) {
   return tool({
     name: 'click_element',
     description:
@@ -367,7 +425,7 @@ function createClickElementTool(onEvent?: (event: AgentEvent) => void, signal?: 
         runBrowserTool('click_element', onEvent, signal, async () => {
           onEvent?.({ type: 'agent:tool-call', name: 'click_element', input });
 
-          const tab = await getActiveTab();
+          const tab = await getBrowserTab(targetTabId);
           const [result] = await browser.scripting.executeScript({
             target: { tabId: tab.id },
             func: clickElementInBrowser,
@@ -383,7 +441,11 @@ function createClickElementTool(onEvent?: (event: AgentEvent) => void, signal?: 
   });
 }
 
-function createTypeIntoElementTool(onEvent?: (event: AgentEvent) => void, signal?: AbortSignal) {
+function createTypeIntoElementTool(
+  targetTabId?: number,
+  onEvent?: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+) {
   return tool({
     name: 'type_into_element',
     description:
@@ -407,7 +469,7 @@ function createTypeIntoElementTool(onEvent?: (event: AgentEvent) => void, signal
         runBrowserTool('type_into_element', onEvent, signal, async () => {
           onEvent?.({ type: 'agent:tool-call', name: 'type_into_element', input });
 
-          const tab = await getActiveTab();
+          const tab = await getBrowserTab(targetTabId);
           const [result] = await browser.scripting.executeScript({
             target: { tabId: tab.id },
             func: typeIntoElementInBrowser,
@@ -423,9 +485,114 @@ function createTypeIntoElementTool(onEvent?: (event: AgentEvent) => void, signal
   });
 }
 
-async function getActiveTab(): Promise<Browser.tabs.Tab & { id: number; windowId: number }> {
-  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+function createClickScreenCoordinateTool(
+  targetTabId?: number,
+  onEvent?: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+) {
+  return tool({
+    name: 'click_screen_coordinate',
+    description:
+      'Click a viewport coordinate on the active page. Use this only with coordinates returned by inspect_screen.usefulTargets, or when the user explicitly gives a visible viewport coordinate. Coordinates are CSS pixels relative to the visible viewport, not page/document coordinates and not physical screenshot pixels.',
+    inputSchema: z.object({
+      x: z.number().describe('Horizontal viewport coordinate in CSS pixels from the left edge of the visible tab.'),
+      y: z.number().describe('Vertical viewport coordinate in CSS pixels from the top edge of the visible tab.'),
+      label: z.string().optional().describe('Optional label for the intended visual target.'),
+    }),
+    outputSchema: z.object({
+      clicked: z.boolean(),
+      x: z.number(),
+      y: z.number(),
+      label: z.string(),
+      tagName: z.string(),
+      elementText: z.string(),
+      reason: z.string(),
+    }),
+    execute: (input) =>
+      runToolSequentially(() =>
+        runBrowserTool('click_screen_coordinate', onEvent, signal, async () => {
+          onEvent?.({ type: 'agent:tool-call', name: 'click_screen_coordinate', input });
 
+          const tab = await getBrowserTab(targetTabId);
+          await waitForTabReady(tab.id);
+          throwIfAborted(signal);
+
+          const [result] = await browser.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: clickScreenCoordinateInBrowser,
+            args: [input],
+          });
+          const scriptResult = requireScriptResult(result, 'click_screen_coordinate');
+
+          await delay(300);
+          onEvent?.({ type: 'agent:tool-result', name: 'click_screen_coordinate', result: scriptResult });
+          return scriptResult;
+        }),
+      ),
+  });
+}
+
+function createHighlightScreenCoordinateTool(
+  targetTabId?: number,
+  onEvent?: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+) {
+  return tool({
+    name: 'highlight_screen_coordinate',
+    description:
+      'Show a temporary red dot at a viewport coordinate on the active page. Use this after inspect_screen returns a visible target coordinate, or when you need to point out a specific on-screen location to the user. Coordinates are CSS pixels relative to the visible viewport, not page/document coordinates.',
+    inputSchema: z.object({
+      x: z.number().describe('Horizontal viewport coordinate in CSS pixels from the left edge of the visible tab.'),
+      y: z.number().describe('Vertical viewport coordinate in CSS pixels from the top edge of the visible tab.'),
+      label: z.string().optional().describe('Optional short label for the highlighted point.'),
+      durationMs: z.number().int().min(500).max(30_000).optional().describe('How long to show the marker. Defaults to 8000.'),
+    }),
+    outputSchema: z.object({
+      highlighted: z.boolean(),
+      x: z.number(),
+      y: z.number(),
+      label: z.string(),
+      durationMs: z.number(),
+      reason: z.string(),
+    }),
+    execute: (input) =>
+      runToolSequentially(() =>
+        runBrowserTool('highlight_screen_coordinate', onEvent, signal, async () => {
+          onEvent?.({ type: 'agent:tool-call', name: 'highlight_screen_coordinate', input });
+
+          const tab = await getBrowserTab(targetTabId);
+          await waitForTabReady(tab.id);
+          throwIfAborted(signal);
+
+          const [result] = await browser.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: highlightScreenCoordinateInBrowser,
+            args: [input],
+          });
+          const scriptResult = requireScriptResult(result, 'highlight_screen_coordinate');
+
+          onEvent?.({ type: 'agent:tool-result', name: 'highlight_screen_coordinate', result: scriptResult });
+          return scriptResult;
+        }),
+      ),
+  });
+}
+
+async function getBrowserTab(targetTabId?: number): Promise<Browser.tabs.Tab & { id: number; windowId: number }> {
+  if (targetTabId !== undefined) {
+    try {
+      const tab = await browser.tabs.get(targetTabId);
+      return ensureUsableTab(tab);
+    } catch {
+      throw new Error('The Focus Lock tab is no longer available. Turn Focus Lock off or lock this chat to another tab.');
+    }
+  }
+
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  return ensureUsableTab(tab);
+}
+
+function ensureUsableTab(tab: Browser.tabs.Tab | undefined): Browser.tabs.Tab & { id: number; windowId: number } {
   if (!tab?.id || tab.windowId === undefined) {
     throw new Error('No active browser tab is available.');
   }
@@ -841,6 +1008,153 @@ function typeIntoElementInBrowser(input: {
   };
 }
 
+function highlightScreenCoordinateInBrowser(input: {
+  x: number;
+  y: number;
+  label?: string;
+  durationMs?: number;
+}) {
+  const markerId = 'browser-ai-coordinate-highlight';
+  const clampedX = Math.round(Math.min(Math.max(input.x, 0), window.innerWidth));
+  const clampedY = Math.round(Math.min(Math.max(input.y, 0), window.innerHeight));
+  const durationMs = Math.min(Math.max(input.durationMs || 8_000, 500), 30_000);
+  const existing = document.getElementById(markerId);
+  existing?.remove();
+
+  const marker = document.createElement('div');
+  const dot = document.createElement('div');
+  const label = input.label?.trim() || '';
+
+  marker.id = markerId;
+  marker.style.position = 'fixed';
+  marker.style.left = `${clampedX}px`;
+  marker.style.top = `${clampedY}px`;
+  marker.style.transform = 'translate(-50%, -50%)';
+  marker.style.zIndex = '2147483647';
+  marker.style.pointerEvents = 'none';
+  marker.style.display = 'flex';
+  marker.style.alignItems = 'center';
+  marker.style.gap = '8px';
+  marker.style.font = '12px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  marker.style.color = '#ffffff';
+
+  dot.style.width = '16px';
+  dot.style.height = '16px';
+  dot.style.borderRadius = '999px';
+  dot.style.background = '#ff1f1f';
+  dot.style.border = '3px solid #ffffff';
+  dot.style.boxShadow = '0 0 0 4px rgba(255, 31, 31, 0.32), 0 8px 24px rgba(0, 0, 0, 0.28)';
+  dot.style.flex = '0 0 auto';
+  marker.append(dot);
+
+  if (label) {
+    const labelElement = document.createElement('div');
+    labelElement.textContent = label.slice(0, 80);
+    labelElement.style.maxWidth = '180px';
+    labelElement.style.padding = '4px 7px';
+    labelElement.style.borderRadius = '6px';
+    labelElement.style.background = 'rgba(20, 20, 20, 0.88)';
+    labelElement.style.boxShadow = '0 6px 18px rgba(0, 0, 0, 0.24)';
+    labelElement.style.whiteSpace = 'nowrap';
+    labelElement.style.overflow = 'hidden';
+    labelElement.style.textOverflow = 'ellipsis';
+    marker.append(labelElement);
+  }
+
+  document.documentElement.append(marker);
+  window.setTimeout(() => {
+    if (marker.isConnected) {
+      marker.remove();
+    }
+  }, durationMs);
+
+  return {
+    highlighted: true,
+    x: clampedX,
+    y: clampedY,
+    label,
+    durationMs,
+    reason: 'Coordinate highlighted with a red dot.',
+  };
+}
+
+function clickScreenCoordinateInBrowser(input: {
+  x: number;
+  y: number;
+  label?: string;
+}) {
+  const x = Math.round(Math.min(Math.max(input.x, 0), window.innerWidth - 1));
+  const y = Math.round(Math.min(Math.max(input.y, 0), window.innerHeight - 1));
+  const label = input.label?.trim() || '';
+  const element = document.elementFromPoint(x, y) as HTMLElement | null;
+
+  if (!element) {
+    return {
+      clicked: false,
+      x,
+      y,
+      label,
+      tagName: '',
+      elementText: '',
+      reason: 'No element was found at that viewport coordinate.',
+    };
+  }
+
+  const clickable = element.closest<HTMLElement>(
+    'a, button, input, select, textarea, summary, [role="button"], [role="link"], [role="menuitem"], [tabindex], [contenteditable="true"]',
+  ) || element;
+  const rect = clickable.getBoundingClientRect();
+  const clientX = Math.min(Math.max(x, rect.left), Math.max(rect.left, rect.right - 1));
+  const clientY = Math.min(Math.max(y, rect.top), Math.max(rect.top, rect.bottom - 1));
+
+  clickable.focus({ preventScroll: true });
+  clickable.dispatchEvent(new PointerEvent('pointerover', {
+    bubbles: true,
+    cancelable: true,
+    pointerType: 'mouse',
+    clientX,
+    clientY,
+  }));
+  clickable.dispatchEvent(new PointerEvent('pointerdown', {
+    bubbles: true,
+    cancelable: true,
+    pointerType: 'mouse',
+    clientX,
+    clientY,
+  }));
+  clickable.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, view: window, clientX, clientY }));
+  clickable.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window, clientX, clientY }));
+  clickable.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window, clientX, clientY }));
+  clickable.dispatchEvent(new PointerEvent('pointerup', {
+    bubbles: true,
+    cancelable: true,
+    pointerType: 'mouse',
+    clientX,
+    clientY,
+  }));
+  clickable.click();
+
+  return {
+    clicked: true,
+    x,
+    y,
+    label,
+    tagName: clickable.tagName.toLowerCase(),
+    elementText: clickable.textContent?.replace(/\s+/g, ' ').trim().slice(0, 160) || '',
+    reason: 'Coordinate clicked.',
+  };
+}
+
+function getViewportMetricsInBrowser() {
+  return {
+    width: window.innerWidth,
+    height: window.innerHeight,
+    devicePixelRatio: window.devicePixelRatio || 1,
+    scrollX: window.scrollX,
+    scrollY: window.scrollY,
+  };
+}
+
 function normalizeBrowserUrl(url: string): string {
   const trimmed = url.trim();
   if (!trimmed) {
@@ -894,11 +1208,33 @@ function toErrorMessage(error: unknown): string {
   return typeof error === 'string' ? error : 'Unknown error';
 }
 
-async function askVisionModel(question: string, screenshotDataUrl: string, signal?: AbortSignal): Promise<{
+async function inspectScreenWithVisionModel(input: {
+  question?: string;
+  includeUsefulTargets?: boolean;
+  maxTargets?: number;
+  viewport: {
+    width: number;
+    height: number;
+    devicePixelRatio: number;
+    scrollX: number;
+    scrollY: number;
+  };
+}, screenshotDataUrl: string, signal?: AbortSignal): Promise<{
   answer: string;
+  pageDescription: string;
   extraContext: string;
+  usefulTargets: Array<{
+    label: string;
+    kind: string;
+    x: number;
+    y: number;
+    confidence: number;
+    reason: string;
+  }>;
   model: string;
 }> {
+  const includeUsefulTargets = input.includeUsefulTargets !== false;
+  const maxTargets = Math.min(Math.max(input.maxTargets ?? 5, 0), 10);
   const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     signal,
@@ -909,19 +1245,29 @@ async function askVisionModel(question: string, screenshotDataUrl: string, signa
     body: JSON.stringify({
       model: VISION_MODEL,
       temperature: 0.1,
-      max_tokens: 300,
+      max_tokens: 700,
       messages: [
         {
           role: 'system',
           content:
-            'Answer the user question from the screenshot. Be concise. Include only minimal extra context if it helps the agent act correctly.',
+            'Inspect the screenshot for a browser automation agent. Describe the visible page, answer the optional question, and when requested identify useful visible buttons, fields, links, or click targets. Return only JSON. Coordinates must be CSS viewport coordinates relative to the top-left of the visible browser viewport, not document coordinates and not physical screenshot pixels. Keep target coordinates centered inside the visible clickable/typable area.',
         },
         {
           role: 'user',
           content: [
             {
               type: 'text',
-              text: `Question: ${question}\n\nReturn JSON with keys answer and extraContext.`,
+              text: [
+                `Question: ${input.question?.trim() || 'Describe the visible page and useful action targets.'}`,
+                `Viewport CSS size: ${input.viewport.width}x${input.viewport.height}`,
+                `Device pixel ratio: ${input.viewport.devicePixelRatio}`,
+                `Page scroll: x=${input.viewport.scrollX}, y=${input.viewport.scrollY}`,
+                `Include useful targets: ${includeUsefulTargets ? 'yes' : 'no'}`,
+                `Maximum useful targets: ${maxTargets}`,
+                'Return JSON with keys answer, pageDescription, extraContext, usefulTargets.',
+                'usefulTargets must be an array of objects: { label, kind, x, y, confidence, reason }.',
+                'Use confidence from 0 to 1. If no reliable target is visible, return an empty array.',
+              ].join('\n'),
             },
             {
               type: 'image_url',
@@ -952,16 +1298,42 @@ async function askVisionModel(question: string, screenshotDataUrl: string, signa
   const content = data.choices?.[0]?.message?.content || '{}';
 
   try {
-    const parsed = JSON.parse(content) as Partial<{ answer: string; extraContext: string }>;
+    const parsed = JSON.parse(content) as Partial<{
+      answer: string;
+      pageDescription: string;
+      extraContext: string;
+      usefulTargets: Array<Partial<{
+        label: string;
+        kind: string;
+        x: number;
+        y: number;
+        confidence: number;
+        reason: string;
+      }>>;
+    }>;
     return {
       answer: parsed.answer || 'No visual answer returned.',
+      pageDescription: parsed.pageDescription || '',
       extraContext: parsed.extraContext || '',
+      usefulTargets: (Array.isArray(parsed.usefulTargets) ? parsed.usefulTargets : [])
+        .slice(0, maxTargets)
+        .map((target) => ({
+          label: target.label || '',
+          kind: target.kind || '',
+          x: Math.round(Number(target.x) || 0),
+          y: Math.round(Number(target.y) || 0),
+          confidence: Math.min(Math.max(Number(target.confidence) || 0, 0), 1),
+          reason: target.reason || '',
+        }))
+        .filter((target) => target.label && target.x >= 0 && target.y >= 0),
       model: VISION_MODEL,
     };
   } catch {
     return {
       answer: content,
+      pageDescription: '',
       extraContext: '',
+      usefulTargets: [],
       model: VISION_MODEL,
     };
   }
@@ -971,6 +1343,7 @@ export async function runChatCompletion(options: {
   model?: string;
   systemPrompt?: string;
   messages: ChatMessage[];
+  targetTabId?: number;
   reasoningEffort?: ReasoningEffort;
   signal?: AbortSignal;
   onEvent?: (event: AgentEvent) => void;
@@ -998,29 +1371,40 @@ export async function runChatCompletion(options: {
   const transcript = options.messages
     .map((message) => `${message.role === 'user' ? 'User' : 'Assistant'}: ${message.content}`)
     .join('\n\n');
+  const tabMode = options.targetTabId === undefined
+    ? 'Browser target mode: use the currently active browser tab at tool execution time.'
+    : 'Browser target mode: browser tools must operate on the tab selected for this request, even if another tab is active.';
 
-  const getPageContextTool = createGetPageContextTool(options.onEvent, options.signal);
-  const searchPageTextTool = createSearchPageTextTool(options.onEvent, options.signal);
-  const askScreenQuestionTool = createAskScreenQuestionTool(options.onEvent, options.signal);
-  const navigateBrowserTool = createNavigateBrowserTool(options.onEvent, options.signal);
-  const scrollPageTool = createScrollPageTool(options.onEvent, options.signal);
-  const clickElementTool = createClickElementTool(options.onEvent, options.signal);
-  const typeIntoElementTool = createTypeIntoElementTool(options.onEvent, options.signal);
+  const getPageContextTool = createGetPageContextTool(options.targetTabId, options.onEvent, options.signal);
+  const searchPageTextTool = createSearchPageTextTool(options.targetTabId, options.onEvent, options.signal);
+  const inspectScreenTool = createInspectScreenTool(options.targetTabId, options.onEvent, options.signal);
+  const navigateBrowserTool = createNavigateBrowserTool(options.targetTabId, options.onEvent, options.signal);
+  const scrollPageTool = createScrollPageTool(options.targetTabId, options.onEvent, options.signal);
+  const clickElementTool = createClickElementTool(options.targetTabId, options.onEvent, options.signal);
+  const typeIntoElementTool = createTypeIntoElementTool(options.targetTabId, options.onEvent, options.signal);
+  const clickScreenCoordinateTool = createClickScreenCoordinateTool(options.targetTabId, options.onEvent, options.signal);
+  const highlightScreenCoordinateTool = createHighlightScreenCoordinateTool(
+    options.targetTabId,
+    options.onEvent,
+    options.signal,
+  );
   let reply = '';
 
   const result = callModel(
     openRouter,
     {
       model,
-      input: `${systemPrompt}\n\nConversation so far:\n${transcript}`,
+      input: `${systemPrompt}\n\n${tabMode}\n\nConversation so far:\n${transcript}`,
       tools: [
         getPageContextTool,
         searchPageTextTool,
-        askScreenQuestionTool,
+        inspectScreenTool,
         navigateBrowserTool,
         scrollPageTool,
         clickElementTool,
         typeIntoElementTool,
+        clickScreenCoordinateTool,
+        highlightScreenCoordinateTool,
       ] as const,
       parallelToolCalls: false,
       temperature: 0.4,
